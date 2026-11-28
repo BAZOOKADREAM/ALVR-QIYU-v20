@@ -1,0 +1,233 @@
+name: Publish QIYU Android release
+
+on:
+  push:
+    tags:
+      - "v*-qiyu*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (for example: v20.14.1-qiyu.1)"
+        required: true
+        type: string
+      source_ref:
+        description: "Commit, branch, or tag to build"
+        required: false
+        default: "main"
+        type: string
+      release_notes:
+        description: "Release notes in Markdown; leave empty to generate them"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark the GitHub Release as a pre-release"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: qiyu-release-${{ github.event.inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build release APKs
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.inputs.outputs.version }}
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Resolve release inputs
+        id: inputs
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_SOURCE_REF: ${{ github.event.inputs.source_ref }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          version="$INPUT_VERSION"
+          source_ref="${INPUT_SOURCE_REF:-main}"
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            version="$TAG_NAME"
+            source_ref="$GITHUB_SHA"
+          fi
+
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::Invalid release tag '$version'. Expected a value such as v20.14.1-qiyu.1."
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "source_ref=$source_ref" >> "$GITHUB_OUTPUT"
+          echo "Building $version from $source_ref"
+
+      - name: Check out release source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.inputs.outputs.source_ref }}
+          fetch-depth: 0
+          submodules: true
+
+      - name: Record source commit
+        id: source
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-33 build-tools;33.0.0 cmake;3.22.1 ndk;25.1.8937393"
+
+      - name: Configure Android NDK
+        shell: bash
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/25.1.8937393" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/25.1.8937393" >> "$GITHUB_ENV"
+
+      - name: Install Rust build tools
+        shell: bash
+        run: |
+          cargo install --locked cargo-ndk --version 4.1.2
+          cargo install --locked cbindgen
+
+      - name: Build Android client library
+        shell: bash
+        run: cargo xtask build-client-lib --release --no-stdcpp
+
+      - name: Build Stable and Nightly APKs
+        working-directory: android
+        shell: bash
+        run: bash gradlew assembleRelease
+
+      - name: Validate and package release assets
+        shell: bash
+        env:
+          VERSION: ${{ steps.inputs.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          stable_source="android/app/build/outputs/apk/Stable/release/app-Stable-release.apk"
+          nightly_source="android/app/build/outputs/apk/Nightly/release/app-Nightly-release.apk"
+          stable_asset="release-assets/ALVR-Client-QIYU-${VERSION}.apk"
+          nightly_asset="release-assets/ALVR-Client-QIYU-${VERSION}-nightly.apk"
+
+          mkdir -p release-assets
+          cp "$stable_source" "$stable_asset"
+          cp "$nightly_source" "$nightly_asset"
+
+          apksigner="$ANDROID_SDK_ROOT/build-tools/33.0.0/apksigner"
+          aapt="$ANDROID_SDK_ROOT/build-tools/33.0.0/aapt"
+
+          "$apksigner" verify --verbose --print-certs "$stable_asset"
+          "$apksigner" verify --verbose --print-certs "$nightly_asset"
+          "$aapt" dump badging "$stable_asset" | head -n 1
+          "$aapt" dump badging "$nightly_asset" | head -n 1
+
+          stable_badging="$("$aapt" dump badging "$stable_asset")"
+          nightly_badging="$("$aapt" dump badging "$nightly_asset")"
+          grep -q "^package: name='alvr.client.quest' " <<< "$stable_badging"
+          grep -q "^package: name='alvr.client.quest.nightly' " <<< "$nightly_badging"
+
+          (
+            cd release-assets
+            sha256sum *.apk > SHA256SUMS.txt
+          )
+
+          ls -lh release-assets
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiyu-release-${{ steps.inputs.outputs.version }}
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download validated assets
+        uses: actions/download-artifact@v4
+        with:
+          name: qiyu-release-${{ needs.build.outputs.version }}
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          RELEASE_NOTES: ${{ github.event.inputs.release_notes }}
+          PRERELEASE: ${{ github.event.inputs.prerelease }}
+          DRAFT: ${{ github.event.inputs.draft }}
+        run: |
+          set -euo pipefail
+          title="ALVR ${VERSION} for QIYU 3 / QIYU Dream"
+
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" release-assets/* --clobber
+            if [[ -n "$RELEASE_NOTES" ]]; then
+              gh release edit "$VERSION" --title "$title" --notes "$RELEASE_NOTES"
+            fi
+            echo "Updated existing release $VERSION"
+          else
+            args=(
+              release create "$VERSION" release-assets/*
+              --target "$SOURCE_SHA"
+              --title "$title"
+            )
+
+            if [[ "$DRAFT" == "true" ]]; then
+              args+=(--draft)
+            elif [[ "$PRERELEASE" == "true" ]]; then
+              args+=(--prerelease)
+            else
+              args+=(--latest)
+            fi
+
+            if [[ -n "$RELEASE_NOTES" ]]; then
+              args+=(--notes "$RELEASE_NOTES")
+            else
+              args+=(--generate-notes)
+            fi
+
+            gh "${args[@]}"
+            echo "Published release $VERSION"
+          fi
+
+          release_url="$(gh release view "$VERSION" --json url --jq .url)"
+          echo "### Release published" >> "$GITHUB_STEP_SUMMARY"
+          echo "[${VERSION}](${release_url}) targets \`${SOURCE_SHA}\`." >> "$GITHUB_STEP_SUMMARY"
